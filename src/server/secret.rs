@@ -22,13 +22,22 @@ pub fn random_password() -> String {
     out
 }
 
-/// Writes `value` to `path` (creating parent directories) with mode 0600.
+/// Writes `value` to `path` (creating parent directories) with mode 0600, atomically: a fresh 0600 temporary
+/// file next to it is renamed into place, so readers never see a partial file.
 pub fn write_secret(path: &Path, value: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    f.write_all(value.as_bytes())?;
-    f.flush()
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(value.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() { let _ = std::fs::remove_file(&tmp); }
+    written
 }
 
 #[cfg(test)]
@@ -44,6 +53,7 @@ mod tests {
         write_secret(&path, "pw2").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "pw2");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temporary file left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

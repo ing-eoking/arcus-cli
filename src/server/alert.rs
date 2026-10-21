@@ -7,14 +7,13 @@
 use super::home::Home;
 use super::supervise::{now_rfc3339, ExitRecord};
 use serde::{Deserialize, Serialize};
-use std::io::{self, BufRead, Read, Write};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const TAIL_LINES: usize = 30;
-/// Lines of each log searched for cause patterns.
-const MATCH_LINES: usize = 200;
 const SLACK_LOG_LINES: usize = 5;
 const SLACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const SLACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -22,9 +21,17 @@ const KERNEL_LOG_TIMEOUT: Duration = Duration::from_secs(3);
 /// Written by stop before signalling; consumed when the exit is recorded.
 pub const STOP_MARKER: &str = "stop_requested";
 
-const SIGABRT: i32 = 6;
-const SIGKILL: i32 = 9;
-const SIGSEGV: i32 = 11;
+const SIGABRT: i32 = libc::SIGABRT;
+const SIGKILL: i32 = libc::SIGKILL;
+const SIGSEGV: i32 = libc::SIGSEGV;
+const SIGBUS: i32 = libc::SIGBUS;
+const SIGILL: i32 = libc::SIGILL;
+/// Written by run_supervised before the run starts: log lengths at that moment.
+pub const OFFSETS: &str = "run_offset.json";
+/// A stop marker older than this does not make an exit expected.
+const MARKER_MAX_AGE: i64 = 600;
+/// At most this much of each log (from its end) is searched for causes.
+const MATCH_BYTES: u64 = 256 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Alert {
@@ -75,32 +82,39 @@ const LOG_RULES: &[(&[&str], &str)] = &[
     (&["Error parsing config file"], "bad arcus.conf"),
 ];
 
-/// True if `text` contains `pid` as a whole number (not as part of a longer one).
-fn mentions_pid(text: &str, pid: u32) -> bool {
-    let p = pid.to_string();
-    text.match_indices(&p).any(|(i, _)| {
-        let before = text[..i].chars().next_back();
-        let after = text[i + p.len()..].chars().next();
-        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+const SIGKILL_HINT: &str = "killed by SIGKILL (manual kill or OOM)";
+const OOM_HINT: &str = "killed by the OOM killer";
+
+/// Signals that mean the process crashed; such an exit always alerts, even after a stop request.
+fn is_crash(signal: Option<i32>) -> bool { matches!(signal, Some(SIGSEGV | SIGABRT | SIGBUS | SIGILL)) }
+
+/// True if `line` contains `<prefix><pid>` with no digit right after (and, for `pid=`, no letter right before).
+fn names_pid(line: &str, prefix: &str, pid: u32) -> bool {
+    let pat = format!("{prefix}{pid}");
+    line.match_indices(&pat).any(|(i, _)| {
+        let before = line[..i].chars().next_back();
+        let after = line[i + pat.len()..].chars().next();
+        !after.is_some_and(|c| c.is_ascii_digit()) && !before.is_some_and(|c| c.is_ascii_alphanumeric())
     })
 }
 
-/// Kernel log evidence that `pid` (or a memcached) was OOM-killed.
-fn kernel_oom(kernel: &str, pid: Option<u32>) -> bool {
+/// Kernel log evidence that `pid` (or, for a cache server, a memcached) was OOM-killed.
+pub fn kernel_oom(kernel: &str, pid: Option<u32>, kind: &str) -> bool {
     kernel.lines().any(|l| {
         let low = l.to_ascii_lowercase();
         (low.contains("out of memory") || low.contains("oom-kill"))
-            && (l.contains("memcached") || pid.is_some_and(|p| mentions_pid(l, p)))
+            && ((kind == "server" && l.contains("memcached"))
+                || pid.is_some_and(|p| names_pid(l, "pid=", p) || names_pid(l, "process ", p)))
     })
 }
 
-/// Rule-based cause hints from the exit status, the log text and (for SIGKILL) the kernel log.
-pub fn causes(_code: Option<i32>, signal: Option<i32>, log: &str, kernel: Option<&str>, pid: Option<u32>) -> Vec<String> {
+/// Rule-based cause hints from the exit status and the log text this run wrote. A SIGKILL gets the generic
+/// hint; delivery replaces it with [`OOM_HINT`] when the kernel log shows an OOM kill.
+pub fn causes(_code: Option<i32>, signal: Option<i32>, log: &str) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     match signal {
-        Some(SIGKILL) if kernel.is_some_and(|k| kernel_oom(k, pid)) => v.push("killed by the OOM killer".into()),
-        Some(SIGKILL) => v.push("killed by SIGKILL (manual kill or OOM)".into()),
-        Some(s @ (SIGSEGV | SIGABRT)) => v.push(format!("crashed (signal {s}); a core dump may exist")),
+        Some(SIGKILL) => v.push(SIGKILL_HINT.into()),
+        Some(s) if is_crash(Some(s)) => v.push(format!("crashed (signal {s}); a core dump may exist")),
         _ => {}
     }
     let low = log.to_ascii_lowercase();
@@ -112,9 +126,49 @@ pub fn causes(_code: Option<i32>, signal: Option<i32>, log: &str, kernel: Option
     v
 }
 
+/// Seconds since the Unix epoch of an RFC 3339 time (`2026-10-21T09:00:00Z`, `...T09:00:00.5+09:00`).
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' { return None; }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let t = s.get(r)?;
+        t.bytes().all(|c| c.is_ascii_digit()).then(|| t.parse().ok()).flatten()
+    };
+    let (y, mo, d, h, mi, se) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let mdays = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&mo) || d < 1 || d > mdays[(mo - 1) as usize] || h > 23 || mi > 59 || se > 60 { return None; }
+    let mut rest = &s[19..];
+    if let Some(f) = rest.strip_prefix('.') {
+        let n = f.bytes().take_while(u8::is_ascii_digit).count();
+        if n == 0 { return None; }
+        rest = &f[n..];
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = match rest.as_bytes().first()? { b'+' => 1, b'-' => -1, _ => return None };
+            let o = rest.as_bytes();
+            if o.len() != 6 || o[3] != b':' { return None; }
+            let (oh, om): (i64, i64) = (rest[1..3].parse().ok()?, rest[4..6].parse().ok()?);
+            if oh > 23 || om > 59 || !rest[1..3].bytes().chain(rest[4..6].bytes()).all(|c| c.is_ascii_digit()) { return None; }
+            sign * (oh * 3600 + om * 60)
+        }
+    };
+    // Days from civil (Howard Hinnant).
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + se - offset)
+}
+
 // ---------------------------------------------------------------- recording
 
 fn unix_ms() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) }
+fn unix_secs() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
 pub fn hostname() -> String {
     let mut buf = [0u8; 256];
@@ -137,28 +191,66 @@ fn identify(dir: &Path) -> Option<(&'static str, String, Home)> {
     Some((kind, name, Home { root: parent.parent()?.to_path_buf() }))
 }
 
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir).map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_file()).collect()).unwrap_or_default()
+}
+
 fn newest_file(dir: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(dir).ok()?.filter_map(Result::ok)
-        .filter(|e| e.path().is_file())
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .max().map(|(_, p)| p)
+    files_in(dir).into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).max().map(|(_, p)| p)
 }
 
 fn tail_lines(path: &Path, n: usize) -> Vec<String> {
     super::jobs::tail(path, n).unwrap_or_default().lines().map(str::to_string).collect()
 }
 
-/// The log shown in the alert, and every log searched for causes.
-fn logs_of(kind: &str, dir: &Path) -> (PathBuf, Vec<PathBuf>) {
-    if kind == "zk_node" {
-        let p = dir.join("zookeeper.log");
-        return (p.clone(), vec![p]);
-    }
-    let run = dir.join("run.log");
-    match newest_file(&dir.join("ARCUSlog")) {
-        Some(a) => (a.clone(), vec![a, run]),
-        None => (run.clone(), vec![run]),
-    }
+/// Every log a run in `dir` writes to (searched for causes).
+fn run_logs(dir: &Path) -> Vec<PathBuf> {
+    let mut v = vec![dir.join("run.log"), dir.join("zookeeper.log")];
+    let mut arcus = files_in(&dir.join("ARCUSlog"));
+    arcus.sort();
+    v.extend(arcus);
+    v
+}
+
+/// The log shown in the alert.
+fn shown_log(kind: &str, dir: &Path) -> PathBuf {
+    if kind == "zk_node" { return dir.join("zookeeper.log"); }
+    newest_file(&dir.join("ARCUSlog")).unwrap_or_else(|| dir.join("run.log"))
+}
+
+/// Records the current length of every log in `dir`, before a new run starts: causes are later matched
+/// only on what that run wrote (the logs append across restarts).
+pub fn snapshot_logs(dir: &Path) {
+    let m: BTreeMap<String, u64> = run_logs(dir).into_iter()
+        .filter_map(|p| Some((p.display().to_string(), std::fs::metadata(&p).ok()?.len()))).collect();
+    if let Ok(b) = serde_json::to_vec(&m) { let _ = write_atomic(&dir.join(OFFSETS), &b); }
+}
+
+/// Text appended to `path` after `offset` (at most the last `MATCH_BYTES` of it).
+fn text_after(path: &Path, offset: u64) -> String {
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let offset = if offset > len { 0 } else { offset }; // truncated or replaced: all of it is new
+    let start = offset.max(len.saturating_sub(MATCH_BYTES));
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() { return String::new(); }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// What this run wrote to its logs (all of a log without a recorded offset).
+fn run_text(dir: &Path) -> String {
+    let offsets: BTreeMap<String, u64> = std::fs::read(dir.join(OFFSETS)).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    run_logs(dir).iter().map(|p| text_after(p, offsets.get(&p.display().to_string()).copied().unwrap_or(0)))
+        .collect::<Vec<_>>().join("\n")
+}
+
+/// Consumes the stop marker; the exit is expected if the marker is recent and the exit is not a crash.
+fn expected_stop(dir: &Path, signal: Option<i32>, now: i64) -> bool {
+    let marker = std::fs::read_to_string(dir.join(STOP_MARKER)).ok();
+    let _ = std::fs::remove_file(dir.join(STOP_MARKER));
+    let fresh = marker.and_then(|t| parse_rfc3339(t.trim())).is_some_and(|t| t <= now + 60 && now - t <= MARKER_MAX_AGE);
+    fresh && !is_crash(signal)
 }
 
 /// Output of `prog args` within `KERNEL_LOG_TIMEOUT`; any failure (missing, denied, slow) is `None`.
@@ -170,15 +262,13 @@ fn quiet_output(prog: &str, args: &[&str]) -> Option<String> {
     let got = rx.recv_timeout(KERNEL_LOG_TIMEOUT).ok();
     if got.is_none() { let _ = child.kill(); }
     let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-    got.filter(|_| ok).map(|b| String::from_utf8_lossy(&b).into_owned())
+    got.filter(|_| ok).map(|b| String::from_utf8_lossy(&b).into_owned()).filter(|t| !t.trim().is_empty())
 }
 
-/// Recent kernel log (Linux only); `None` when it cannot be read (e.g. dmesg denied).
+/// Recent kernel log (Linux only): `journalctl -k`, else `dmesg`; `None` when neither can be read.
 fn kernel_log() -> Option<String> {
     if !cfg!(target_os = "linux") { return None; }
-    let parts: Vec<String> = [quiet_output("dmesg", &[]), quiet_output("journalctl", &["-k", "--since", "-5min", "--no-pager", "-q"])]
-        .into_iter().flatten().collect();
-    (!parts.is_empty()).then(|| parts.join("\n"))
+    quiet_output("journalctl", &["-k", "--since", "-5min", "--no-pager", "-q"]).or_else(|| quiet_output("dmesg", &[]))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -196,18 +286,16 @@ pub fn read_alert(path: &Path) -> Option<Alert> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Builds the alert for the exit `rec` of the process `pid` supervised in `dir`; `kernel` is consulted for SIGKILL.
-fn build(dir: &Path, pid: Option<u32>, rec: &ExitRecord, kernel: &dyn Fn() -> Option<String>) -> Option<(Home, Alert)> {
+/// Builds the alert for the exit `rec` of the process `pid` supervised in `dir`.
+fn build(dir: &Path, pid: Option<u32>, rec: &ExitRecord) -> Option<(Home, Alert)> {
     let (kind, name, home) = identify(dir)?;
-    let expected = std::fs::remove_file(dir.join(STOP_MARKER)).is_ok();
-    let (log_path, searched) = logs_of(kind, dir);
-    let text: String = searched.iter().map(|p| tail_lines(p, MATCH_LINES).join("\n")).collect::<Vec<_>>().join("\n");
-    let k = if rec.signal == Some(SIGKILL) { kernel() } else { None };
+    let expected = expected_stop(dir, rec.signal, unix_secs());
+    let log_path = shown_log(kind, dir);
     let id = format!("{}-{kind}-{name}", unix_ms());
     let alert = Alert {
         id, time: now_rfc3339(), host: hostname(), kind: kind.into(), name, pid,
         code: rec.code, signal: rec.signal, note: rec.note.clone(), expected,
-        cause: causes(rec.code, rec.signal, &text, k.as_deref(), pid),
+        cause: causes(rec.code, rec.signal, &run_text(dir)),
         log_tail: tail_lines(&log_path, TAIL_LINES),
         log_path: log_path.display().to_string(),
         last_exit_path: dir.join("last_exit.json").display().to_string(),
@@ -219,11 +307,7 @@ fn build(dir: &Path, pid: Option<u32>, rec: &ExitRecord, kernel: &dyn Fn() -> Op
 /// Writes the alert for an exit just recorded in `<dir>/last_exit.json`. Returns the alert file when it should
 /// be delivered (not an expected stop); call [`deliver`] with it after the rest of the exit bookkeeping.
 pub fn record(dir: &Path, pid: Option<u32>, rec: &ExitRecord) -> Option<PathBuf> {
-    record_with(dir, pid, rec, &kernel_log)
-}
-
-fn record_with(dir: &Path, pid: Option<u32>, rec: &ExitRecord, kernel: &dyn Fn() -> Option<String>) -> Option<PathBuf> {
-    let (home, alert) = build(dir, pid, rec, kernel)?;
+    let (home, alert) = build(dir, pid, rec)?;
     let path = home.alerts_dir().join(format!("{}.json", alert.id));
     if let Err(e) = write_alert(&path, &alert) {
         eprintln!("WARNING: cannot write alert {}: {e}", path.display());
@@ -326,8 +410,15 @@ pub fn post_slack(url: &str, text: &str) -> Result<(), String> {
 }
 
 /// Posts the alert at `path` to Slack if alerts.toml enables it, and records the outcome in the alert file.
-pub fn deliver(path: &Path) {
+/// For a SIGKILL the kernel log is checked first (here, not while recording the exit, as it can be slow).
+pub fn deliver(path: &Path) { deliver_with(path, &kernel_log) }
+
+fn deliver_with(path: &Path, kernel: &dyn Fn() -> Option<String>) {
     let Some(mut a) = read_alert(path) else { return };
+    if a.signal == Some(SIGKILL) && a.cause.iter().any(|c| c == SIGKILL_HINT)
+        && kernel().is_some_and(|k| kernel_oom(&k, a.pid, &a.kind)) {
+        for c in a.cause.iter_mut().filter(|c| *c == SIGKILL_HINT) { *c = OOM_HINT.into(); }
+    }
     let Some(home) = path.parent().and_then(Path::parent).map(|r| Home { root: r.to_path_buf() }) else { return };
     let outcome = match load_config(&home) {
         Ok(Some(AlertsConfig { slack_webhook: Some(url), slack: true, .. })) => post_slack(&url, &slack_text(&a)),
@@ -348,12 +439,12 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Alerts newest first.
-pub fn list(home: &Home, since: Option<&str>, include_expected: bool, limit: usize) -> Vec<Alert> {
+/// Alerts newest first; `since` is seconds since the Unix epoch (see [`parse_rfc3339`]).
+pub fn list(home: &Home, since: Option<i64>, include_expected: bool, limit: usize) -> Vec<Alert> {
     let mut v: Vec<Alert> = std::fs::read_dir(home.alerts_dir()).map(|rd| rd.filter_map(Result::ok)
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| read_alert(&e.path())).collect()).unwrap_or_default();
-    v.retain(|a| (include_expected || !a.expected) && since.is_none_or(|s| a.time.as_str() >= s));
+    v.retain(|a| (include_expected || !a.expected) && since.is_none_or(|s| parse_rfc3339(&a.time).is_none_or(|t| t >= s)));
     v.sort_by(|a, b| b.id.cmp(&a.id));
     v.truncate(limit);
     v
@@ -381,34 +472,63 @@ mod tests {
 
     #[test]
     fn cause_table() {
-        let none: Option<&str> = None;
-        type Case<'a> = (Option<i32>, Option<i32>, &'a str, Option<&'a str>, Option<u32>, &'a [&'a str]);
+        type Case<'a> = (Option<i32>, Option<i32>, &'a str, &'a [&'a str]);
         let cases: &[Case] = &[
-            (Some(0), None, "", none, Some(1), &[]),
-            (None, Some(9), "", none, Some(42), &["killed by SIGKILL (manual kill or OOM)"]),
-            (None, Some(9), "", Some("Out of memory: Killed process 42 (memcached)"), Some(42), &["killed by the OOM killer"]),
-            (None, Some(9), "", Some("Memory cgroup out of memory: Killed process 4242 (java)"), Some(42), &["killed by SIGKILL (manual kill or OOM)"]),
-            (None, Some(9), "", Some("oom-kill:constraint=CONSTRAINT_NONE,task=memcached,pid=7"), Some(42), &["killed by the OOM killer"]),
-            (None, Some(9), "", Some("oom-kill:task=java,pid=42,uid=1"), Some(42), &["killed by the OOM killer"]),
-            (None, Some(11), "", none, None, &["crashed (signal 11); a core dump may exist"]),
-            (None, Some(6), "", none, None, &["crashed (signal 6); a core dump may exist"]),
-            (None, Some(15), "", none, None, &[]),
-            (Some(1), None, "zk: ZOO_SESSION_EXPIRED state", none, None, &["ZooKeeper session expired"]),
-            (Some(1), None, "Session expired for /arcus", none, None, &["ZooKeeper session expired"]),
-            (Some(1), None, "Heartbeat failure. hb_timeout=2000", none, None, &["heartbeat failure (hb timeout)"]),
-            (Some(1), None, "Failed to initialize zk client", none, None, &["cannot reach ZooKeeper"]),
-            (Some(1), None, "zk cannot to be ZOO_CONNECTED_STATE", none, None, &["cannot reach ZooKeeper"]),
-            (Some(71), None, "failed to listen on TCP port 11211: Address already in use", none, None, &["port in use"]),
-            (Some(1), None, "Out of memory allocating", none, None, &["memory allocation failure"]),
-            (Some(1), None, "mmap: Cannot allocate memory", none, None, &["memory allocation failure"]),
-            (Some(1), None, "Error parsing config file arcus.conf", none, None, &["bad arcus.conf"]),
-            (None, Some(6), "Heartbeat failure\nAddress already in use", none, None,
+            (Some(0), None, "", &[]),
+            (None, Some(9), "", &["killed by SIGKILL (manual kill or OOM)"]),
+            (None, Some(11), "", &["crashed (signal 11); a core dump may exist"]),
+            (None, Some(6), "", &["crashed (signal 6); a core dump may exist"]),
+            (None, Some(libc::SIGBUS), "", &[]),
+            (None, Some(15), "", &[]),
+            (Some(1), None, "zk: ZOO_SESSION_EXPIRED state", &["ZooKeeper session expired"]),
+            (Some(1), None, "Session expired for /arcus", &["ZooKeeper session expired"]),
+            (Some(1), None, "Heartbeat failure. hb_timeout=2000", &["heartbeat failure (hb timeout)"]),
+            (Some(1), None, "Failed to initialize zk client", &["cannot reach ZooKeeper"]),
+            (Some(1), None, "zk cannot to be ZOO_CONNECTED_STATE", &["cannot reach ZooKeeper"]),
+            (Some(71), None, "failed to listen on TCP port 11211: Address already in use", &["port in use"]),
+            (Some(1), None, "Out of memory allocating", &["memory allocation failure"]),
+            (Some(1), None, "mmap: Cannot allocate memory", &["memory allocation failure"]),
+            (Some(1), None, "Error parsing config file arcus.conf", &["bad arcus.conf"]),
+            (None, Some(6), "Heartbeat failure\nAddress already in use",
                 &["crashed (signal 6); a core dump may exist", "heartbeat failure (hb timeout)", "port in use"]),
-            (Some(1), None, "out of memory\nCannot allocate", none, None, &["memory allocation failure"]),
+            (Some(1), None, "out of memory\nCannot allocate", &["memory allocation failure"]),
         ];
-        for (code, sig, log, kernel, pid, want) in cases {
-            assert_eq!(causes(*code, *sig, log, *kernel, *pid), want.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                "code {code:?} signal {sig:?} log {log:?} kernel {kernel:?}");
+        for (code, sig, log, want) in cases {
+            let mut want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+            if *sig == Some(libc::SIGBUS) { want = vec![format!("crashed (signal {}); a core dump may exist", libc::SIGBUS)]; }
+            assert_eq!(causes(*code, *sig, log), want, "code {code:?} signal {sig:?} log {log:?}");
+        }
+    }
+
+    #[test]
+    fn kernel_oom_table() {
+        let cases: &[(&str, Option<u32>, &str, bool)] = &[
+            ("Out of memory: Killed process 42 (memcached)", Some(42), "server", true),
+            ("Out of memory: Killed process 42 (java)", Some(42), "zk_node", true),
+            ("Memory cgroup out of memory: Killed process 4242 (java)", Some(42), "zk_node", false),
+            ("oom-kill:constraint=CONSTRAINT_NONE,task=memcached,pid=7", Some(42), "server", true),
+            ("oom-kill:constraint=CONSTRAINT_NONE,task=memcached,pid=7", Some(42), "zk_node", false),
+            ("oom-kill:task=java,pid=42,uid=1", Some(42), "zk_node", true),
+            ("oom-kill:task=java,ppid=42,pid=9", Some(42), "zk_node", false),
+            ("Out of memory: 42 pages", Some(42), "zk_node", false),
+            ("Killed process 42 (java) for some other reason", Some(42), "zk_node", false),
+            ("Out of memory: Killed process 42 (java)", None, "zk_node", false),
+        ];
+        for (k, pid, kind, want) in cases {
+            assert_eq!(kernel_oom(k, *pid, kind), *want, "{k} pid {pid:?} {kind}");
+        }
+    }
+
+    #[test]
+    fn rfc3339_parsing() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("2024-02-29T12:34:56Z"), Some(1_709_210_096));
+        assert_eq!(parse_rfc3339("2024-02-29T21:34:56+09:00"), Some(1_709_210_096));
+        assert_eq!(parse_rfc3339("2024-02-29T12:04:56.123-00:30"), Some(1_709_210_096));
+        assert_eq!(parse_rfc3339(&now_rfc3339()).map(|t| (t - unix_secs()).abs() <= 2), Some(true));
+        for bad in ["", "2024-02-29", "2024-02-30T00:00:00Z", "2024-02-29T12:34:56", "2024-02-29 12:34:56Z",
+            "2024-02-29T12:34:56+0900", "2024-13-01T00:00:00Z", "2024-02-29T12:34:56.Z", "+024-02-29T12:34:56Z"] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
         }
     }
 
@@ -426,7 +546,7 @@ mod tests {
         let d = instance_dir(&home, "c1");
         let lines: String = (0..40).map(|i| format!("line {i}\n")).collect();
         std::fs::write(d.join("ARCUSlog").join("arcus.log"), format!("{lines}Heartbeat failure\n")).unwrap();
-        let p = record_with(&d, Some(7), &rec(Some(1), None), &|| panic!("no kernel log for an exit code")).unwrap();
+        let p = record(&d, Some(7), &rec(Some(1), None)).unwrap();
         assert!(p.starts_with(home.alerts_dir()));
         let a = read_alert(&p).unwrap();
         assert_eq!(p.file_stem().unwrap().to_str().unwrap(), a.id);
@@ -442,17 +562,47 @@ mod tests {
     }
 
     #[test]
-    fn alert_for_signal_zk_node_uses_kernel_log() {
+    fn causes_only_from_the_current_run() {
+        let home = tmp_home("offset");
+        let d = instance_dir(&home, "o1");
+        std::fs::write(d.join("run.log"), "failed to listen: Address already in use\n").unwrap();
+        std::fs::write(d.join("ARCUSlog").join("old.log"), "Heartbeat failure\n").unwrap();
+        snapshot_logs(&d);
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(d.join("run.log")).unwrap().write_all(b"started\n").unwrap();
+        std::fs::write(d.join("ARCUSlog").join("new.log"), "Error parsing config file\n").unwrap();
+        let a = read_alert(&record(&d, None, &rec(Some(1), None)).unwrap()).unwrap();
+        assert_eq!(a.cause, vec!["bad arcus.conf"], "stale lines before the offset must not count");
+        // log_tail still shows the end of the shown log, old lines included
+        let a2 = { std::fs::remove_file(d.join("ARCUSlog").join("new.log")).unwrap(); std::fs::remove_file(d.join("ARCUSlog").join("old.log")).unwrap();
+            read_alert(&record(&d, None, &rec(Some(1), None)).unwrap()).unwrap() };
+        assert!(a2.cause.is_empty(), "{:?}", a2.cause);
+        assert_eq!(a2.log_tail, vec!["failed to listen: Address already in use", "started"]);
+        // without an offsets file (older supervisor) the whole log counts
+        std::fs::remove_file(d.join(OFFSETS)).unwrap();
+        assert_eq!(read_alert(&record(&d, None, &rec(Some(1), None)).unwrap()).unwrap().cause, vec!["port in use"]);
+        let _ = std::fs::remove_dir_all(&home.root);
+    }
+
+    #[test]
+    fn sigkill_zk_node_refined_by_kernel_log_at_delivery() {
         let home = tmp_home("sig");
         let d = home.zk_dir().join("node2");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("zookeeper.log"), "starting\n").unwrap();
-        let p = record_with(&d, Some(42), &rec(None, Some(9)), &|| Some("Out of memory: Killed process 42 (java)".into())).unwrap();
+        let p = record(&d, Some(42), &rec(None, Some(9))).unwrap();
         let a = read_alert(&p).unwrap();
         assert_eq!((a.kind.as_str(), a.name.as_str(), a.signal), ("zk_node", "node2", Some(9)));
-        assert_eq!(a.cause, vec!["killed by the OOM killer"]);
+        assert_eq!(a.cause, vec![SIGKILL_HINT]);
         assert!(a.log_path.ends_with("node2/zookeeper.log"));
         assert_eq!(a.log_tail, vec!["starting"]);
+        deliver_with(&p, &|| Some("Out of memory: Killed process 42 (java)".into()));
+        assert_eq!(read_alert(&p).unwrap().cause, vec![OOM_HINT]);
+        let p = record(&d, Some(43), &rec(None, Some(9))).unwrap();
+        deliver_with(&p, &|| None); // kernel log unreadable: silent, generic hint stays
+        assert_eq!(read_alert(&p).unwrap().cause, vec![SIGKILL_HINT]);
+        let p = record(&d, Some(44), &rec(Some(1), None)).unwrap();
+        deliver_with(&p, &|| panic!("no kernel log for an exit code"));
         let _ = std::fs::remove_dir_all(&home.root);
     }
 
@@ -460,15 +610,38 @@ mod tests {
     fn expected_stop_is_recorded_not_delivered() {
         let home = tmp_home("exp");
         let d = instance_dir(&home, "e1");
-        std::fs::write(d.join(STOP_MARKER), "").unwrap();
-        assert_eq!(record_with(&d, Some(1), &rec(Some(0), None), &|| None), None);
+        std::fs::write(d.join(STOP_MARKER), now_rfc3339()).unwrap();
+        assert_eq!(record(&d, Some(1), &rec(Some(0), None)), None);
         assert!(!d.join(STOP_MARKER).exists(), "marker consumed");
         let all = list(&home, None, true, 20);
         assert_eq!(all.len(), 1);
         assert!(all[0].expected && all[0].slack_sent.is_none());
         assert!(list(&home, None, false, 20).is_empty());
         // the next exit is not expected any more
-        assert!(record_with(&d, Some(1), &rec(Some(1), None), &|| None).is_some());
+        assert!(record(&d, Some(1), &rec(Some(1), None)).is_some());
+        let _ = std::fs::remove_dir_all(&home.root);
+    }
+
+    #[test]
+    fn stale_marker_or_crash_still_alerts() {
+        let home = tmp_home("stale");
+        let d = instance_dir(&home, "s1");
+        let now = unix_secs();
+        let at = |secs: i64| std::fs::write(d.join(STOP_MARKER), super::super::supervise::rfc3339_of(secs as u64)).unwrap();
+        at(now - 11 * 60);
+        assert!(!expected_stop(&d, Some(15), now), "stale marker");
+        assert!(!d.join(STOP_MARKER).exists());
+        at(now - 60);
+        assert!(expected_stop(&d, Some(15), now));
+        for crash in [libc::SIGSEGV, libc::SIGABRT, libc::SIGBUS, libc::SIGILL] {
+            at(now);
+            assert!(!expected_stop(&d, Some(crash), now), "signal {crash}");
+        }
+        std::fs::write(d.join(STOP_MARKER), "").unwrap();
+        assert!(!expected_stop(&d, Some(15), now), "marker without a time");
+        assert!(!expected_stop(&d, Some(15), now), "no marker");
+        at(now - 11 * 60);
+        assert!(record(&d, Some(1), &rec(Some(0), None)).is_some());
         let _ = std::fs::remove_dir_all(&home.root);
     }
 
@@ -477,7 +650,7 @@ mod tests {
         let home = tmp_home("unk");
         let d = home.root.join("elsewhere").join("x");
         std::fs::create_dir_all(&d).unwrap();
-        assert_eq!(record_with(&d, None, &rec(Some(1), None), &|| None), None);
+        assert_eq!(record(&d, None, &rec(Some(1), None)), None);
         let _ = std::fs::remove_dir_all(&home.root);
     }
 
@@ -514,7 +687,7 @@ mod tests {
         std::fs::write(d.join("run.log"), (0..10).map(|i| format!("r{i}\n")).collect::<String>()).unwrap();
         let (url, rx) = serve_once("200 OK");
         save_config(&home, &AlertsConfig { slack_webhook: Some(url), slack: true, claude: false }).unwrap();
-        let p = record_with(&d, Some(5), &rec(None, Some(11)), &|| None).unwrap();
+        let p = record(&d, Some(5), &rec(None, Some(11))).unwrap();
         deliver(&p);
         let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(req.starts_with("POST /services/T000/B000/SECRETTOKEN"), "{req}");
@@ -534,7 +707,7 @@ mod tests {
         let d = instance_dir(&home, "f1");
         let (url, _rx) = serve_once("500 Internal Server Error");
         save_config(&home, &AlertsConfig { slack_webhook: Some(url), slack: true, claude: false }).unwrap();
-        let p = record_with(&d, None, &rec(Some(1), None), &|| None).unwrap();
+        let p = record(&d, None, &rec(Some(1), None)).unwrap();
         deliver(&p);
         let raw = std::fs::read_to_string(&p).unwrap();
         let a = read_alert(&p).unwrap();
@@ -552,7 +725,7 @@ mod tests {
     fn slack_off_or_missing_config_does_not_post() {
         let home = tmp_home("slackoff");
         let d = instance_dir(&home, "o1");
-        let p = record_with(&d, None, &rec(Some(1), None), &|| None).unwrap();
+        let p = record(&d, None, &rec(Some(1), None)).unwrap();
         deliver(&p);
         assert_eq!(read_alert(&p).unwrap().slack_sent, Some(false));
         let (url, rx) = serve_once("200 OK");
@@ -607,7 +780,7 @@ mod tests {
         let ids = |v: Vec<Alert>| v.into_iter().map(|a| a.id).collect::<Vec<_>>();
         assert_eq!(ids(list(&home, None, false, 20)), ["300-server-n", "100-server-n"]);
         assert_eq!(ids(list(&home, None, true, 2)), ["300-server-n", "200-server-n"]);
-        assert_eq!(ids(list(&home, Some("2026-01-02T00:00:00Z"), false, 20)), ["300-server-n"]);
+        assert_eq!(ids(list(&home, parse_rfc3339("2026-01-02T09:00:00+09:00"), false, 20)), ["300-server-n"]);
         let a = ack(&home, "100-server-n").unwrap();
         assert!(a.acknowledged && a.acknowledged_at.is_some());
         assert!(read_alert(&home.alerts_dir().join("100-server-n.json")).unwrap().acknowledged);

@@ -116,16 +116,23 @@ impl Tool for Alerts {
             description: "List failure alerts (a cache server or ZooKeeper node exited) newest first, with cause hints and the log tail. \
                 Nothing is restarted automatically: show the alert to the user and let them decide. Mark handled alerts with arcus_alert_ack.",
             input_schema: json!({"type": "object", "properties": {
-                "since": {"type": "string", "description": "Only alerts at or after this RFC 3339 UTC time, e.g. 2026-10-21T00:00:00Z"},
+                "since": {"type": "string", "description": "Only alerts at or after this RFC 3339 time, e.g. 2026-10-21T00:00:00Z or 2026-10-21T09:00:00+09:00"},
                 "include_expected": {"type": "boolean", "description": "Include exits that followed arcus_stop / arcus_zk_stop (default false)"},
                 "limit": {"type": "integer", "description": "Maximum number of alerts (recommended 20)"}
             }}),
         }
     }
     fn call(&self, ctx: &Ctx, args: &Value) -> ToolResult {
-        let since = arg_opt_str(args, "since");
+        let since = match arg_opt_str(args, "since") {
+            None => None,
+            Some(s) => match alert::parse_rfc3339(&s) {
+                Some(t) => Some(t),
+                None => return ToolResult::err(format!(
+                    "invalid `since` `{s}`: use an RFC 3339 time such as 2026-10-21T00:00:00Z or 2026-10-21T09:00:00+09:00")),
+            },
+        };
         let limit = arg_u64(args, "limit").unwrap_or(20).min(1000) as usize;
-        let list = alert::list(&ctx.home, since.as_deref(), arg_bool(args, "include_expected", false), limit);
+        let list = alert::list(&ctx.home, since, arg_bool(args, "include_expected", false), limit);
         if list.is_empty() { return ToolResult::ok("No alerts.", Some(json!({"alerts": []}))); }
         let text = list.iter().map(|a| {
             let flags = [a.expected.then_some("expected"), a.acknowledged.then_some("acknowledged")].into_iter().flatten().collect::<Vec<_>>();
@@ -258,6 +265,10 @@ mod tests {
         assert!(!r.is_error, "{}", r.text);
         assert!(Alerts.call(&ctx, &json!({})).text.contains("acknowledged"));
         assert!(AlertAck.call(&ctx, &json!({"id": "../../x"})).is_error);
+        assert_eq!(Alerts.call(&ctx, &json!({"since": "2000-01-01T09:00:00+09:00"})).structured.unwrap()["alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(Alerts.call(&ctx, &json!({"since": "2999-01-01T00:00:00Z"})).text, "No alerts.");
+        let r = Alerts.call(&ctx, &json!({"since": "yesterday"}));
+        assert!(r.is_error && r.text.contains("RFC 3339"), "{}", r.text);
         let _ = std::fs::remove_dir_all(ctx.home.root.parent().unwrap());
     }
 }

@@ -45,6 +45,9 @@ fn rfc3339(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+#[cfg(test)]
+pub fn rfc3339_of(secs: u64) -> String { rfc3339(secs) }
+
 pub fn now_rfc3339() -> String {
     rfc3339(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
 }
@@ -88,6 +91,7 @@ pub fn run_supervised(dir: &Path, mut cmd: Command, log: std::fs::File) -> io::R
     let (server_pid, supervisor_pid, last_exit) = (dir.join("server.pid"), dir.join("supervisor.pid"), dir.join("last_exit.json"));
     let _ = std::fs::remove_file(&last_exit);
     std::fs::write(&supervisor_pid, std::process::id().to_string())?;
+    super::alert::snapshot_logs(dir);
     let spawned = cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn();
     let mut child = match spawned {
         Ok(c) => c,
@@ -99,9 +103,9 @@ pub fn run_supervised(dir: &Path, mut cmd: Command, log: std::fs::File) -> io::R
     let mut deliver = None;
     let result = waited.and_then(|st| {
         let rec = exit_record(st, now_rfc3339());
-        write_exit_record(&last_exit, &rec)?;
-        deliver = super::alert::record(dir, Some(pid), &rec);
-        Ok(())
+        let written = write_exit_record(&last_exit, &rec);
+        deliver = super::alert::record(dir, Some(pid), &rec); // even if last_exit.json could not be written
+        written
     });
     let _ = std::fs::remove_file(&server_pid);
     let _ = std::fs::remove_file(&supervisor_pid);
@@ -240,7 +244,12 @@ pub fn stop(home: &Home, name: &InstanceName, force: bool) -> io::Result<StopOut
     let p = Paths::new(home, name);
     if !is_running(&p.server_pid(), "memcached") { return Ok(StopOutcome::NotRunning); }
     let Some(pid) = read_pid(&p.server_pid()) else { return Ok(StopOutcome::NotRunning) };
-    mark_stop_requested(&p.dir);
+    stop_pid(&p.dir, pid, force)
+}
+
+/// Marks the stop as requested in `dir`, then SIGTERM (and with `force` SIGKILL) to `pid`.
+fn stop_pid(dir: &Path, pid: u32, force: bool) -> io::Result<StopOutcome> {
+    mark_stop_requested(dir);
     signal(pid, libc::SIGTERM);
     if wait_gone(pid, STOP_WAIT) { return Ok(StopOutcome::Stopped); }
     if !force { return Ok(StopOutcome::StillRunning); }
@@ -318,6 +327,22 @@ mod tests {
         std::fs::write(&f, "999999").unwrap();
         assert!(!is_running(&f, "memcached"));
         assert!(!is_running(&dir.join("missing"), "memcached"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_marks_the_exit_as_requested() {
+        let dir = std::env::temp_dir().join(format!("arcus-sup-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let reaper = std::thread::spawn(move || child.wait());
+        assert_eq!(stop_pid(&dir, pid, false).unwrap(), StopOutcome::Stopped);
+        let _ = reaper.join();
+        let marker = std::fs::read_to_string(dir.join(super::super::alert::STOP_MARKER)).unwrap();
+        let t = super::super::alert::parse_rfc3339(&marker).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        assert!((now - t).abs() <= 15, "{marker}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

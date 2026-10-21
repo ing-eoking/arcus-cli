@@ -540,6 +540,25 @@ mod tests {
     }
 
     #[test]
+    fn record_exit_creates_an_alert() {
+        let home = tmp_home("rec");
+        let dir = home.root.join("instances").join("a1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("server.pid"), "4242").unwrap();
+        std::fs::write(dir.join("supervisor.pid"), "4241").unwrap();
+        let t = Target { dir: dir.clone(), comm: "memcached" };
+        t.record_exit(1, &orphan_exit_record("t".into()));
+        assert!(!home.alerts_dir().exists(), "server.pid names another process: nothing recorded");
+        t.record_exit(4242, &orphan_exit_record("t".into()));
+        assert!(dir.join("last_exit.json").exists() && !dir.join("server.pid").exists() && !dir.join("supervisor.pid").exists());
+        let alerts = crate::server::alert::list(&home, None, true, 20);
+        assert_eq!(alerts.len(), 1);
+        let a = &alerts[0];
+        assert_eq!((a.kind.as_str(), a.name.as_str(), a.pid, a.note.as_deref(), a.expected), ("server", "a1", Some(4242), Some(UNKNOWN_EXIT), false));
+        let _ = std::fs::remove_dir_all(&home.root);
+    }
+
+    #[test]
     fn stale_socket_is_replaced() {
         let home = tmp_home("stale");
         let sock = home.root.join("agent.sock");
