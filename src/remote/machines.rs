@@ -147,6 +147,35 @@ pub fn save_machine(home: &Home, m: &Machine) -> io::Result<()> {
     std::fs::rename(&tmp, &path)
 }
 
+/// What arcus_host_check last found on a machine.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct CheckState {
+    pub arcus_cli: bool,
+    pub agent_running: bool,
+    pub time: String,
+}
+
+pub fn load_check_states(home: &Home) -> std::collections::BTreeMap<String, CheckState> {
+    std::fs::read(home.host_check_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Records the result of a successful host check (best effort).
+pub fn record_check(home: &Home, name: &str, state: CheckState) {
+    let mut all = load_check_states(home);
+    all.insert(name.to_string(), state);
+    let Ok(b) = serde_json::to_vec_pretty(&all) else { return };
+    let path = home.host_check_file();
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, b).is_err() || std::fs::rename(&tmp, &path).is_err() { let _ = std::fs::remove_file(&tmp); }
+}
+
+/// Registered machines (hosts.toml) where the last host check found arcus-cli installed.
+pub fn machines_with_arcus_cli(home: &Home) -> Vec<String> {
+    let checks = load_check_states(home);
+    load_machines(home).unwrap_or_default().into_iter()
+        .filter(|m| checks.get(&m.name).is_some_and(|c| c.arcus_cli)).map(|m| m.name).collect()
+}
+
 /// Machine names: 1..=255 chars, no whitespace/control chars, no '/', not starting with '-'.
 pub fn valid_machine_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && !s.starts_with('-')
@@ -246,6 +275,19 @@ mod tests {
         assert!(save_machine(&home, &mk("h", "-oX", None)).is_err());
         assert!(save_machine(&home, &mk("h", "u", Some("-oX"))).is_err());
         assert!(save_machine(&home, &mk("h", "u", Some("/k"))).is_ok());
+    }
+
+    #[test]
+    fn check_cache_selects_registered_machines_with_arcus_cli() {
+        let home = Home::new(Some(tmp("checks"))).unwrap();
+        assert!(machines_with_arcus_cli(&home).is_empty());
+        for n in ["a", "b", "c"] { save_machine(&home, &Machine { name: n.into(), target: Target::SshAlias }).unwrap(); }
+        record_check(&home, "a", CheckState { arcus_cli: true, agent_running: true, time: "t".into() });
+        record_check(&home, "b", CheckState { arcus_cli: false, ..Default::default() });
+        record_check(&home, "alias-only", CheckState { arcus_cli: true, ..Default::default() });
+        assert_eq!(machines_with_arcus_cli(&home), ["a"]);
+        record_check(&home, "a", CheckState { arcus_cli: false, ..Default::default() });
+        assert!(machines_with_arcus_cli(&home).is_empty());
     }
 
     #[test]

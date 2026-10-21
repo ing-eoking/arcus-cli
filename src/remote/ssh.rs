@@ -150,8 +150,8 @@ pub fn classify(stderr: &str, status: i32, dest_label: &str) -> Option<SshError>
             hint: format!("run \"ssh-copy-id {dest_label}\" once in a terminal"),
         });
     }
-    if stderr.contains("Could not resolve hostname") || stderr.contains("Connection refused")
-        || stderr.contains("timed out") {
+    if ["Could not resolve hostname", "Connection refused", "timed out", "No route to host", "Network is unreachable"]
+        .iter().any(|p| stderr.contains(p)) {
         return Some(SshError::Unreachable(stderr.trim().to_string()));
     }
     let _ = status;
@@ -258,7 +258,15 @@ impl Ssh<'_> {
 
     /// Run `remote_cmd` (one argument, interpreted by the remote shell).
     pub fn exec(&self, remote_cmd: &str, stdin: &[u8]) -> Result<SshOutput, SshError> {
-        let gui = gui_available();
+        self.exec_with(remote_cmd, stdin, gui_available())
+    }
+
+    /// Like [`Ssh::exec`] but never asks for a password (BatchMode), for background polling.
+    pub fn exec_batch(&self, remote_cmd: &str, stdin: &[u8]) -> Result<SshOutput, SshError> {
+        self.exec_with(remote_cmd, stdin, false)
+    }
+
+    fn exec_with(&self, remote_cmd: &str, stdin: &[u8], gui: bool) -> Result<SshOutput, SshError> {
         let out = self.runner.run("ssh", &self.ssh_argv(remote_cmd, gui), stdin, &askpass_env(gui))
             .map_err(|e| SshError::Unreachable(e.to_string()))?;
         self.finish(out)
@@ -332,6 +340,8 @@ mod tests {
         }
         assert!(matches!(classify("ssh: Could not resolve hostname x", 255, "x"), Some(SshError::Unreachable(_))));
         assert!(matches!(classify("Connection refused", 255, "x"), Some(SshError::Unreachable(_))));
+        assert!(matches!(classify("ssh: connect to host h port 22: No route to host", 255, "x"), Some(SshError::Unreachable(_))));
+        assert!(matches!(classify("ssh: connect to host h port 22: Network is unreachable", 255, "x"), Some(SshError::Unreachable(_))));
         assert!(classify("whatever", 1, "x").is_none());
     }
 

@@ -253,7 +253,7 @@ fn expected_stop(dir: &Path, signal: Option<i32>, now: i64) -> bool {
     fresh && !is_crash(signal)
 }
 
-/// Output of `prog args` within `KERNEL_LOG_TIMEOUT`; any failure (missing, denied, slow) is `None`.
+/// Output of `prog args` within `KERNEL_LOG_TIMEOUT`, possibly empty; `None` when it cannot run, is slow or exits non-zero.
 fn quiet_output(prog: &str, args: &[&str]) -> Option<String> {
     let mut child = Command::new(prog).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut out = child.stdout.take()?;
@@ -262,13 +262,22 @@ fn quiet_output(prog: &str, args: &[&str]) -> Option<String> {
     let got = rx.recv_timeout(KERNEL_LOG_TIMEOUT).ok();
     if got.is_none() { let _ = child.kill(); }
     let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-    got.filter(|_| ok).map(|b| String::from_utf8_lossy(&b).into_owned()).filter(|t| !t.trim().is_empty())
+    got.filter(|_| ok).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Recent kernel log (Linux only): `journalctl -k`, else `dmesg`; `None` when neither can be read.
+/// `journal` is journalctl's output (`None` if it failed). Only a failed journalctl falls back to dmesg: empty
+/// journalctl output means there are no recent kernel messages. Empty text is `None`.
+fn pick_kernel_log(journal: Option<String>, dmesg: &dyn Fn() -> Option<String>) -> Option<String> {
+    match journal {
+        Some(j) => Some(j),
+        None => dmesg(),
+    }.filter(|t| !t.trim().is_empty())
+}
+
+/// Recent kernel log (Linux only): `journalctl -k`, or `dmesg` when journalctl fails; `None` when there is nothing.
 fn kernel_log() -> Option<String> {
     if !cfg!(target_os = "linux") { return None; }
-    quiet_output("journalctl", &["-k", "--since", "-5min", "--no-pager", "-q"]).or_else(|| quiet_output("dmesg", &[]))
+    pick_kernel_log(quiet_output("journalctl", &["-k", "--since", "-5min", "--no-pager", "-q"]), &|| quiet_output("dmesg", &[]))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -517,6 +526,16 @@ mod tests {
         for (k, pid, kind, want) in cases {
             assert_eq!(kernel_oom(k, *pid, kind), *want, "{k} pid {pid:?} {kind}");
         }
+    }
+
+    #[test]
+    fn kernel_log_falls_back_to_dmesg_only_when_journalctl_fails() {
+        let dmesg = || Some("dmesg text".to_string());
+        assert_eq!(pick_kernel_log(Some("journal".into()), &|| panic!("dmesg must not run")), Some("journal".into()));
+        assert_eq!(pick_kernel_log(Some("  \n".into()), &|| panic!("empty journal means no recent messages")), None);
+        assert_eq!(pick_kernel_log(None, &dmesg), Some("dmesg text".into()));
+        assert_eq!(pick_kernel_log(None, &|| Some(" \n".into())), None);
+        assert_eq!(pick_kernel_log(None, &|| None), None);
     }
 
     #[test]

@@ -181,6 +181,50 @@ Known limits: on macOS the exit status of a server is unknown after its
 supervisor dies. Installing from a release needs a release tag matching the
 local binary (`ARCUS_CLI_TAG`); a development build must pass `binary` explicitly.
 
+### Alerts
+
+When a supervised cache server or ZooKeeper node exits, arcus-cli records an
+alert in `~/.arcus-cli/alerts/` with rule-based cause hints and the log tail.
+Exits that follow `arcus_stop` / `arcus_zk_stop` are recorded as expected and not
+delivered. Nothing is ever restarted automatically.
+
+- **Setup**: run `arcus-cli --alerts-setup` in a terminal. It asks for the Slack
+  incoming webhook URL (hidden input) and whether to deliver alerts to Slack and to
+  Claude, and writes `~/.arcus-cli/alerts.toml` (mode 600). The webhook URL never
+  passes through a tool. `arcus_alerts_config` shows or toggles `slack` / `claude`,
+  and `arcus_alerts_config {machines: [...]}` copies this computer's `alerts.toml`
+  to those machines so their supervisors post to Slack too.
+- **Claude Code session**: with `claude = true`, new alerts are pushed into a running
+  Claude Code session through a channel (research preview). Launch Claude Code with:
+
+  ```bash
+  claude --dangerously-load-development-channels server:arcus
+  ```
+
+  This works only in the Claude Code CLI (interactive sessions; the VS Code
+  extension does not support channels). On Team / Enterprise plans an admin must
+  enable channels. The server polls every 15 seconds: this computer's alerts, and
+  those of every machine registered with `arcus_host_add` where `arcus_host_check`
+  found arcus-cli. A machine that fails two polls in a row (unreachable or timeout)
+  is reported once as unreachable (and posted to Slack when Slack delivery is on),
+  and again when it answers. Authentication and host key problems are reported once
+  as a configuration problem. Alerts already pushed are tracked in
+  `~/.arcus-cli/alerts/pushed.json`; a new session pushes only alerts newer than its
+  start (or than the last one pushed).
+- **What an alert looks like** in the session:
+
+  ```
+  <channel source="arcus" severity="error" kind="server" name="cache1" machine="dev-1" alert_id="1761000000000-server-cache1">
+  ARCUS server `cache1` on machine `dev-1` (host1) exited (signal 11) at 2026-10-21T00:00:00Z: crashed (signal 11); a core dump may exist
+  log: /home/u/.arcus-cli/instances/cache1/ARCUSlog/arcus.log
+  alert id: 1761000000000-server-cache1 (details: arcus_alerts with machine "dev-1")
+  </channel>
+  ```
+
+  Claude shows it and waits; ask it to analyze when you want (it uses
+  `arcus_alerts` and the log paths). `arcus_alerts` lists alerts (`since`,
+  `include_expected`, `limit`, `machine`); `arcus_alert_ack {id}` marks one handled.
+
 ### Files
 
 Everything lives under `~/.arcus-cli/` (override with `--home <dir>`):

@@ -1,5 +1,6 @@
 //! Minimal synchronous MCP server over stdio: one JSON-RPC message per line.
 pub mod alert_tools;
+pub mod channel;
 pub mod config_tools;
 pub mod remote_tools;
 pub mod tools;
@@ -7,9 +8,28 @@ pub mod tools;
 use crate::server::home::Home;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
+use std::sync::{Arc, Mutex};
 
 const LATEST: &str = "2025-06-18";
+/// Claude Code does not register a channel on protocol revision 2026-07-28: do not add it here.
 const SUPPORTED: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/// Given to Claude as context with the initialize result.
+pub const INSTRUCTIONS: &str = "arcus-cli sends ARCUS failure alerts as <channel source=\"arcus\" ...> events. They are one-way \
+notifications: show the alert to the user briefly and wait; analyze only when the user asks (use arcus_alerts and the log paths). \
+Never restart servers on your own.";
+
+/// The one stdout writer of `--mcp`: responses and channel notifications are written as whole lines under one lock.
+#[derive(Clone)]
+pub struct Out(Arc<Mutex<Box<dyn Write + Send>>>);
+impl Out {
+    pub fn new(w: impl Write + Send + 'static) -> Out { Out(Arc::new(Mutex::new(Box::new(w)))) }
+    pub fn send(&self, v: &Value) -> io::Result<()> {
+        let line = format!("{v}\n");
+        let mut w = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_all(line.as_bytes())?;
+        w.flush()
+    }
+}
 
 pub struct Ctx {
     pub home: Home,
@@ -105,8 +125,9 @@ fn handle(msg: &Value, tools: &[Box<dyn Tool>], ctx: &Ctx) -> Option<Value> {
                 .filter(|v| SUPPORTED.contains(v)).unwrap_or(LATEST);
             reply(id, json!({
                 "protocolVersion": v,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "experimental": {"claude/channel": {}}},
                 "serverInfo": {"name": "arcus-cli", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS,
             }))
         }
         "ping" => reply(id, json!({})),
@@ -130,19 +151,23 @@ fn handle(msg: &Value, tools: &[Box<dyn Tool>], ctx: &Ctx) -> Option<Value> {
     })
 }
 
-pub fn serve(input: impl BufRead, mut output: impl Write, tools: Vec<Box<dyn Tool>>, ctx: Ctx) -> io::Result<()> {
+/// Serves requests from `input`, writing responses through `out`. `on_initialized` runs when the client sends
+/// `notifications/initialized` (notifications may be pushed only after that).
+pub fn serve(input: impl BufRead, out: &Out, tools: Vec<Box<dyn Tool>>, ctx: Ctx, on_initialized: &mut dyn FnMut()) -> io::Result<()> {
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() { continue; }
         let resp = match serde_json::from_str::<Value>(&line) {
             Err(e) => Some(error(&Value::Null, -32700, &format!("parse error: {e}"))),
-            Ok(msg) if msg.is_object() => handle(&msg, &tools, &ctx),
+            Ok(msg) if msg.is_object() => {
+                if msg.get("id").is_none() && msg.get("method").and_then(Value::as_str) == Some("notifications/initialized") {
+                    on_initialized();
+                }
+                handle(&msg, &tools, &ctx)
+            }
             Ok(_) => Some(error(&Value::Null, -32600, "invalid request")),
         };
-        if let Some(r) = resp {
-            writeln!(output, "{r}")?;
-            output.flush()?;
-        }
+        if let Some(r) = resp { out.send(&r)?; }
     }
     Ok(())
 }
@@ -170,14 +195,26 @@ mod tests {
         fn call(&self, _ctx: &Ctx, _args: &Value) -> ToolResult { panic!("kaboom") }
     }
 
-    fn raw(lines: &[&str]) -> String {
+    /// A writer whose bytes the test can read back.
+    #[derive(Clone, Default)]
+    pub(crate) struct SharedBuf(pub std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl io::Write for SharedBuf {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> { self.0.lock().unwrap().extend_from_slice(b); Ok(b.len()) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    impl SharedBuf {
+        pub(crate) fn text(&self) -> String { String::from_utf8(self.0.lock().unwrap().clone()).unwrap() }
+    }
+
+    fn raw_counting(lines: &[&str], inits: &mut usize) -> String {
         let dir = std::env::temp_dir().join(format!("arcus-cli-mcp-test-{}", std::process::id()));
         let ctx = Ctx::new(crate::server::home::Home::new(Some(dir)).unwrap());
-        let mut out = Vec::new();
+        let buf = SharedBuf::default();
         let input = lines.join("\n") + "\n";
-        serve(Cursor::new(input), &mut out, vec![Box::new(Echo), Box::new(Boom)], ctx).unwrap();
-        String::from_utf8(out).unwrap()
+        serve(Cursor::new(input), &Out::new(buf.clone()), vec![Box::new(Echo), Box::new(Boom)], ctx, &mut || *inits += 1).unwrap();
+        buf.text()
     }
+    fn raw(lines: &[&str]) -> String { raw_counting(lines, &mut 0) }
     fn run(lines: &[&str]) -> Vec<Value> {
         raw(lines).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }
@@ -191,6 +228,31 @@ mod tests {
         assert_eq!(out[0]["result"]["serverInfo"]["name"], "arcus-cli");
         assert_eq!(out[1]["result"]["tools"][0]["name"], "echo");
         assert_eq!(out[1]["result"]["tools"][0]["inputSchema"]["type"], "object");
+    }
+    #[test] fn initialize_declares_claude_channel_and_instructions() {
+        let mut inits = 0;
+        let out: Vec<Value> = raw_counting(&[r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28"}}"#,
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#], &mut inits)
+            .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let r = &out[0]["result"];
+        assert_eq!(r["capabilities"]["experimental"]["claude/channel"], json!({}));
+        assert_eq!(r["capabilities"]["tools"], json!({}));
+        assert_ne!(r["protocolVersion"], "2026-07-28", "channels are not registered on that revision");
+        let i = r["instructions"].as_str().unwrap();
+        assert!(i.contains("<channel source=\"arcus\"") && i.contains("Never restart servers on your own"), "{i}");
+        assert_eq!(inits, 1, "notifications/initialized reported once");
+    }
+    #[test] fn writer_never_interleaves_lines() {
+        let buf = SharedBuf::default();
+        let out = Out::new(buf.clone());
+        let threads: Vec<_> = (0..8).map(|t| {
+            let o = out.clone();
+            std::thread::spawn(move || for i in 0..200 { o.send(&json!({"t": t, "i": i, "pad": "x".repeat(500)})).unwrap(); })
+        }).collect();
+        for t in threads { t.join().unwrap(); }
+        let text = buf.text();
+        assert_eq!(text.lines().count(), 1600);
+        for l in text.lines() { assert_eq!(serde_json::from_str::<Value>(l).unwrap()["pad"].as_str().unwrap().len(), 500); }
     }
     #[test] fn initialize_unknown_version_falls_back() {
         let out = run(&[r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,

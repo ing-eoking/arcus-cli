@@ -124,8 +124,15 @@ fn main() -> rustyline::Result<()> {
             let session_dir = server::release::current_session_gh_dir();
             let ctx = mcp::Ctx { home: home.clone(), gh_session_dir: session_dir.clone() };
             let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            let served = mcp::serve(stdin.lock(), stdout.lock(), mcp::tools::registry(), ctx);
+            let out = mcp::Out::new(std::io::stdout());
+            // Alerts are pushed into the Claude Code session only after the client finished initializing.
+            let mut watching = false;
+            let mut start_watcher = || {
+                if !std::mem::replace(&mut watching, true) {
+                    mcp::channel::spawn(home.clone(), out.clone(), mcp::channel::POLL_INTERVAL);
+                }
+            };
+            let served = mcp::serve(stdin.lock(), &out, mcp::tools::registry(), ctx, &mut start_watcher);
             // A temporary gh login (no keyring) lives as long as this MCP server session (stdin EOF included).
             if let Some(dir) = &session_dir { server::release::end_session_login(&home, dir); }
             if let Err(e) = served {

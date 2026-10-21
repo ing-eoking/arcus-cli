@@ -54,33 +54,46 @@ pub fn forward(ctx: &Ctx, tool: &str, args: &Value, machine: &str, runner: &dyn 
 }
 
 pub(crate) fn forward_with(ctx: &Ctx, tool: &str, args: &Value, machine: &str, runner: &dyn Runner, config: &std::path::Path) -> ToolResult {
-    if !tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return ToolResult::err(format!("invalid tool name `{tool}`"));
+    match forward_checked(ctx, tool, args, machine, runner, config, false) {
+        Ok(r) => r,
+        Err(SshError::HostKeyUnknown { fingerprint }) => unknown_host_key(machine, &fingerprint),
+        Err(SshError::Remote { status, stderr }) if is_missing_binary(status, &stderr) => missing_binary_hint(machine),
+        Err(SshError::Remote { status, stderr }) => ToolResult::err(format!("remote command failed ({status}): {}", first_lines(stderr.trim()))),
+        Err(e) => ssh_error_result(e),
     }
-    let m = match resolve(&ctx.home, machine, config) { Ok(m) => m, Err(e) => return ToolResult::err(e) };
+}
+
+/// Like [`forward_with`], but an SSH-level failure (host key, authentication, unreachable, or ssh's own
+/// exit 255) is returned as the `SshError`; `batch` never asks for a password.
+pub(crate) fn forward_checked(ctx: &Ctx, tool: &str, args: &Value, machine: &str, runner: &dyn Runner,
+                              config: &std::path::Path, batch: bool) -> Result<ToolResult, SshError> {
+    if !tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Ok(ToolResult::err(format!("invalid tool name `{tool}`")));
+    }
+    let m = match resolve(&ctx.home, machine, config) { Ok(m) => m, Err(e) => return Ok(ToolResult::err(e)) };
     let ssh = Ssh { home: &ctx.home, runner, machine: &m, policy: HostKeyPolicy::Strict };
     let cmd = format!("~/.arcus-cli/bin/arcus-cli --call {tool} --home ~/.arcus-cli");
     let stdin = args.to_string();
-    let out = match ssh.exec(&cmd, stdin.as_bytes()) {
+    let res = if batch { ssh.exec_batch(&cmd, stdin.as_bytes()) } else { ssh.exec(&cmd, stdin.as_bytes()) };
+    let out = match res {
         Ok(o) => o,
-        Err(SshError::Remote { status, stderr }) => {
-            if is_missing_binary(status, &stderr) { return missing_binary_hint(machine); }
-            return ToolResult::err(format!("remote command failed ({status}): {}", first_lines(stderr.trim())));
+        Err(SshError::Remote { status, stderr }) if status != 255 => {
+            if is_missing_binary(status, &stderr) { return Ok(missing_binary_hint(machine)); }
+            return Ok(ToolResult::err(format!("remote command failed ({status}): {}", first_lines(stderr.trim()))));
         }
-        Err(SshError::HostKeyUnknown { fingerprint }) => return unknown_host_key(machine, &fingerprint),
-        Err(e) => return ssh_error_result(e),
+        Err(e) => return Err(e),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let parsed = stdout.lines().find(|l| l.starts_with("{\"arcus_call\":"))
         .and_then(|l| serde_json::from_str::<Value>(l).ok());
     let Some(v) = parsed else {
-        if is_missing_binary(out.status, &out.stderr) { return missing_binary_hint(machine); }
-        return ToolResult::err(format!(
+        if is_missing_binary(out.status, &out.stderr) { return Ok(missing_binary_hint(machine)); }
+        return Ok(ToolResult::err(format!(
             "no result from `{machine}` for {tool} (exit {}):\n{}\n{}",
-            out.status, first_lines(&stdout), first_lines(&out.stderr)));
+            out.status, first_lines(&stdout), first_lines(&out.stderr))));
     };
     let Some(mut res) = v.get("result").and_then(ToolResult::from_json) else {
-        return ToolResult::err(format!("unparseable result from `{machine}` for {tool}"));
+        return Ok(ToolResult::err(format!("unparseable result from `{machine}` for {tool}")));
     };
     let mut s = match res.structured.take() { Some(Value::Object(o)) => Value::Object(o), Some(other) => json!({"value": other}), None => json!({}) };
     s["machine"] = json!(machine);
@@ -90,7 +103,7 @@ pub(crate) fn forward_with(ctx: &Ctx, tool: &str, args: &Value, machine: &str, r
     if remote_tag != local && remote_tag != "dev" && local != "dev" {
         res.text.push_str(&format!("\n(note: `{machine}` runs arcus-cli {remote_tag}, this computer runs {local})"));
     }
-    res
+    Ok(res)
 }
 
 /// Adds an optional `machine` argument to a tool and routes the call there when given.
@@ -200,6 +213,21 @@ mod tests {
         let r = forward_with(&ctx, "zk_ls", &json!({}), "dev-1", &f, &cfg);
         assert!(r.is_error && r.text.contains("arcus_host_check") && r.text.contains("SHA256:abc"), "{}", r.text);
         assert!(r.text.contains("dev-1"));
+    }
+
+    #[test]
+    fn forward_checked_keeps_ssh_errors() {
+        let (ctx, cfg) = setup("checked");
+        let f = fake(255, "", "ssh: connect to host 10.0.0.1 port 22: Connection refused");
+        assert!(matches!(forward_checked(&ctx, "zk_ls", &json!({}), "dev-1", &f, &cfg, true), Err(SshError::Unreachable(_))));
+        let f = fake(255, "", "u@h: Permission denied (publickey).");
+        assert!(matches!(forward_checked(&ctx, "zk_ls", &json!({}), "dev-1", &f, &cfg, true), Err(SshError::AuthFailed { .. })));
+        let f = fake(255, "", "kex_exchange_identification: Connection closed by remote host");
+        assert!(matches!(forward_checked(&ctx, "zk_ls", &json!({}), "dev-1", &f, &cfg, true), Err(SshError::Remote { status: 255, .. })));
+        let r = forward_with(&ctx, "zk_ls", &json!({}), "dev-1", &fake(255, "", "Connection closed"), &cfg);
+        assert!(r.is_error && r.text.contains("remote command failed (255)"), "{}", r.text);
+        let f = fake(127, "", "arcus-cli: No such file or directory");
+        assert!(forward_checked(&ctx, "zk_ls", &json!({}), "dev-1", &f, &cfg, true).unwrap().text.contains("arcus_host_install"));
     }
 
     #[test]

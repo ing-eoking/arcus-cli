@@ -40,6 +40,8 @@ impl Home {
     pub fn gh_dir(&self) -> PathBuf { self.root.join("gh") }
     #[allow(dead_code)] // used by src/remote
     pub fn hosts_file(&self) -> PathBuf { self.root.join("hosts.toml") }
+    /// What the last arcus_host_check found on each machine.
+    pub fn host_check_file(&self) -> PathBuf { self.root.join("host_check.json") }
     #[allow(dead_code)]
     pub fn ssh_dir(&self) -> PathBuf { self.root.join("ssh") }
     pub fn dist_dir(&self) -> PathBuf { self.root.join("dist") }

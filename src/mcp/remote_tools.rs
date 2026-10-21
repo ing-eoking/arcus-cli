@@ -128,6 +128,11 @@ pub fn host_check(home: &Home, runner: &dyn Runner, config: &Path, args: &Value)
     let text = String::from_utf8_lossy(&out.stdout);
     let mut v = match parse_check(&text) { Ok(v) => v, Err(e) => return ToolResult::err(e) };
     v["machine"] = json!(name);
+    crate::remote::machines::record_check(home, &name, crate::remote::machines::CheckState {
+        arcus_cli: !v["arcus_cli"].is_null(),
+        agent_running: v["agent"]["running"].as_bool() == Some(true),
+        time: crate::server::supervise::now_rfc3339(),
+    });
     let summary = format!("{name}: {} {} (target {}), arcus-cli {}, agent {}",
         v["os"].as_str().unwrap_or("?"), v["arch"].as_str().unwrap_or("?"),
         v["target"].as_str().unwrap_or("unsupported"),
@@ -573,6 +578,8 @@ mod tests {
         assert_eq!(s["arcus_cli"]["version"], "1.0.0");
         assert!(s["agent"].is_null());
         assert_eq!(s["machine"], "dev-1");
+        let c = &crate::remote::machines::load_check_states(&home)["dev-1"];
+        assert!(c.arcus_cli && !c.agent_running, "check result cached for the alert watcher");
     }
 
     #[test]

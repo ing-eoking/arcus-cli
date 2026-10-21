@@ -118,6 +118,7 @@ impl Tool for Alerts {
             input_schema: json!({"type": "object", "properties": {
                 "since": {"type": "string", "description": "Only alerts at or after this RFC 3339 time, e.g. 2026-10-21T00:00:00Z or 2026-10-21T09:00:00+09:00"},
                 "include_expected": {"type": "boolean", "description": "Include exits that followed arcus_stop / arcus_zk_stop (default false)"},
+                "after_id": {"type": "string", "description": "Only alerts whose id sorts after this alert id"},
                 "limit": {"type": "integer", "description": "Maximum number of alerts (recommended 20)"}
             }}),
         }
@@ -132,7 +133,9 @@ impl Tool for Alerts {
             },
         };
         let limit = arg_u64(args, "limit").unwrap_or(20).min(1000) as usize;
-        let list = alert::list(&ctx.home, since, arg_bool(args, "include_expected", false), limit);
+        let mut list = alert::list(&ctx.home, since, arg_bool(args, "include_expected", false), usize::MAX);
+        if let Some(after) = arg_opt_str(args, "after_id") { list.retain(|a| a.id > after); }
+        list.truncate(limit);
         if list.is_empty() { return ToolResult::ok("No alerts.", Some(json!({"alerts": []}))); }
         let text = list.iter().map(|a| {
             let flags = [a.expected.then_some("expected"), a.acknowledged.then_some("acknowledged")].into_iter().flatten().collect::<Vec<_>>();
@@ -267,6 +270,8 @@ mod tests {
         assert!(AlertAck.call(&ctx, &json!({"id": "../../x"})).is_error);
         assert_eq!(Alerts.call(&ctx, &json!({"since": "2000-01-01T09:00:00+09:00"})).structured.unwrap()["alerts"].as_array().unwrap().len(), 1);
         assert_eq!(Alerts.call(&ctx, &json!({"since": "2999-01-01T00:00:00Z"})).text, "No alerts.");
+        assert_eq!(Alerts.call(&ctx, &json!({"after_id": id})).text, "No alerts.");
+        assert_eq!(Alerts.call(&ctx, &json!({"after_id": "1"})).structured.unwrap()["alerts"][0]["id"], json!(id));
         let r = Alerts.call(&ctx, &json!({"since": "yesterday"}));
         assert!(r.is_error && r.text.contains("RFC 3339"), "{}", r.text);
         let _ = std::fs::remove_dir_all(ctx.home.root.parent().unwrap());
