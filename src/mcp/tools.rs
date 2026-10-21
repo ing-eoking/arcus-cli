@@ -38,6 +38,7 @@ pub fn registry() -> Vec<Box<dyn Tool>> {
         Box::new(Remote(StatusTool)),
     ];
     v.extend(super::config_tools::registry());
+    v.extend(super::alert_tools::registry());
     v.extend(super::remote_tools::registry());
     v
 }

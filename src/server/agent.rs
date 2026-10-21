@@ -122,10 +122,12 @@ impl Target {
     /// Records how the server `pid` exited (if `server.pid` still names it) and drops the pid files.
     fn record_exit(&self, pid: u32, rec: &ExitRecord) {
         if self.server_pid() != Some(pid) { return; }
-        // Alert hook point (as in `supervise::run_supervised`): the server has exited; `rec` says how.
         let _ = write_exit_record(&self.dir.join("last_exit.json"), rec);
+        let deliver = super::alert::record(&self.dir, Some(pid), rec);
         let _ = std::fs::remove_file(self.dir.join("server.pid"));
         let _ = std::fs::remove_file(self.dir.join("supervisor.pid"));
+        // Off the reaper/watcher thread: a slow Slack post must not delay recording other exits.
+        if let Some(alert) = deliver { std::thread::spawn(move || super::alert::deliver(&alert)); }
     }
 }
 

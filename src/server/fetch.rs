@@ -87,7 +87,7 @@ fn send(req: &Request, global: Option<Duration>) -> io::Result<ureq::http::Respo
 }
 
 /// Error description with any URL (which could carry a query string) removed.
-fn transport_reason(e: &ureq::Error) -> String {
+pub(crate) fn transport_reason(e: &ureq::Error) -> String {
     match e {
         ureq::Error::Io(io) => io.kind().to_string(),
         ureq::Error::Timeout(_) => "timeout".to_string(),

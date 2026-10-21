@@ -94,12 +94,25 @@ pub fn run_supervised(dir: &Path, mut cmd: Command, log: std::fs::File) -> io::R
         Err(e) => { let _ = std::fs::remove_file(&supervisor_pid); return Err(e); }
     };
     let _ = std::fs::write(&server_pid, child.id().to_string());
+    let pid = child.id();
     let waited = child.wait();
-    // Alert hook point: the server has exited; `rec` says how.
-    let result = waited.and_then(|st| write_exit_record(&last_exit, &exit_record(st, now_rfc3339())));
+    let mut deliver = None;
+    let result = waited.and_then(|st| {
+        let rec = exit_record(st, now_rfc3339());
+        write_exit_record(&last_exit, &rec)?;
+        deliver = super::alert::record(dir, Some(pid), &rec);
+        Ok(())
+    });
     let _ = std::fs::remove_file(&server_pid);
     let _ = std::fs::remove_file(&supervisor_pid);
+    // Last: a slow or failing Slack post must not hold up the exit bookkeeping above.
+    if let Some(alert) = deliver { super::alert::deliver(&alert); }
     result
+}
+
+/// Marks the coming exit of the process supervised in `dir` as requested (arcus_stop / arcus_zk_stop).
+pub fn mark_stop_requested(dir: &Path) {
+    let _ = std::fs::write(dir.join(super::alert::STOP_MARKER), now_rfc3339());
 }
 
 pub fn write_exit_record(path: &Path, rec: &ExitRecord) -> io::Result<()> {
@@ -173,6 +186,7 @@ pub fn start(home: &Home, name: &InstanceName) -> io::Result<u32> {
             "something already answers `version` on 127.0.0.1:{}; not starting a second server", cfg.port)));
     }
     let _ = std::fs::remove_file(p.last_exit());
+    let _ = std::fs::remove_file(p.dir.join(super::alert::STOP_MARKER));
     let log = open_log(&p)?;
     let mut child = Command::new(std::env::current_exe()?)
         .args(["--supervise", name.as_str(), "--home"]).arg(&home.root)
@@ -226,6 +240,7 @@ pub fn stop(home: &Home, name: &InstanceName, force: bool) -> io::Result<StopOut
     let p = Paths::new(home, name);
     if !is_running(&p.server_pid(), "memcached") { return Ok(StopOutcome::NotRunning); }
     let Some(pid) = read_pid(&p.server_pid()) else { return Ok(StopOutcome::NotRunning) };
+    mark_stop_requested(&p.dir);
     signal(pid, libc::SIGTERM);
     if wait_gone(pid, STOP_WAIT) { return Ok(StopOutcome::Stopped); }
     if !force { return Ok(StopOutcome::StillRunning); }

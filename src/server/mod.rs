@@ -11,3 +11,4 @@ pub mod release;
 pub mod zookeeper;
 pub mod supervise;
 pub mod agent;
+pub mod alert;

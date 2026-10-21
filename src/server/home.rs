@@ -43,6 +43,8 @@ impl Home {
     #[allow(dead_code)]
     pub fn ssh_dir(&self) -> PathBuf { self.root.join("ssh") }
     pub fn dist_dir(&self) -> PathBuf { self.root.join("dist") }
+    pub fn alerts_dir(&self) -> PathBuf { self.root.join("alerts") }
+    pub fn alerts_file(&self) -> PathBuf { self.root.join("alerts.toml") }
     pub fn secrets(&self) -> PathBuf { self.root.join("secrets") }
     pub fn instance(&self, name: &InstanceName) -> PathBuf { self.root.join("instances").join(name.as_str()) }
 }

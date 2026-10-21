@@ -354,6 +354,7 @@ pub fn start_members(home: &Home, members: &[Node], my_ids: Option<&[u32]>, vers
                 "org.apache.zookeeper.server.quorum.QuorumPeerMain".into(), cfg.display().to_string()] };
             std::fs::write(launch_file(home, n.id), serde_json::to_vec_pretty(&launch).map_err(io::Error::other)?)?;
             let _ = std::fs::remove_file(dir.join("last_exit.json"));
+            let _ = std::fs::remove_file(dir.join(super::alert::STOP_MARKER));
             let _ = std::fs::remove_file(old_node_pid_file(home, n.id));
             let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("zookeeper.log"))?;
             let child = Command::new(&exe)
@@ -400,7 +401,7 @@ pub fn start_members(home: &Home, members: &[Node], my_ids: Option<&[u32]>, vers
             for (id, mut c) in children {
                 // Stop java first: its supervisor then records the exit and leaves by itself.
                 match live_pid_in(&pid_file(home, id)) {
-                    Some(pid) => { kill_pid(pid); wait_exit(pid, 5); }
+                    Some(pid) => { super::supervise::mark_stop_requested(&node_dir(home, id)); kill_pid(pid); wait_exit(pid, 5); }
                     None => if matches!(c.try_wait(), Ok(None)) { kill_pid(c.id()) },
                 }
                 let _ = c.wait();
@@ -421,7 +422,10 @@ pub fn stop(home: &Home) -> io::Result<usize> {
     let mut seen_any = ensemble_file(home).exists();
     let mut stopped = 0;
     for f in &files {
-        if let Some(pid) = live_pid_in(f) { kill_pid(pid); wait_exit(pid, 5); stopped += 1; seen_any = true; }
+        if let Some(pid) = live_pid_in(f) {
+            if let Some(dir) = f.parent().filter(|d| *d != home.zk_dir()) { super::supervise::mark_stop_requested(dir); }
+            kill_pid(pid); wait_exit(pid, 5); stopped += 1; seen_any = true;
+        }
         match std::fs::remove_file(f) {
             Ok(()) => seen_any = true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}

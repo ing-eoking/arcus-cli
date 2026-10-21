@@ -19,7 +19,7 @@ pub const TAG: &str = match option_env!("ARCUS_CLI_TAG") { Some(t) => t, None =>
 
 #[derive(Parser, Debug)]
 #[command(version = env!("ARCUS_CLI_VERSION"), about, long_about = None)]
-#[command(group(ArgGroup::new("mode").multiple(true).args(["mcp", "job", "supervise", "supervise_zk", "call", "agent", "agent_status"])))]
+#[command(group(ArgGroup::new("mode").multiple(true).args(["mcp", "job", "supervise", "supervise_zk", "call", "agent", "agent_status", "alerts_setup"])))]
 struct Args {
     /// Host name or IP or Unix path
     #[arg(long, default_value_t = String::from("127.0.0.1"))]
@@ -86,6 +86,12 @@ struct Args {
     #[arg(long, hide = true, action=ArgAction::SetTrue)]
     agent_status: bool,
 
+    /// Set up failure alerts in a terminal: Slack webhook URL (hidden input) and delivery channels,
+    /// saved to <home>/alerts.toml with mode 600
+    #[arg(long, action=ArgAction::SetTrue,
+          conflicts_with_all = ["mcp", "host", "port", "zookeeper", "udp", "req_id", "unix", "timeout", "sasl"])]
+    alerts_setup: bool,
+
     /// Answer an ssh password prompt with a GUI dialog (internal; ssh's askpass protocol)
     #[arg(long, hide = true, value_name = "PROMPT")]
     askpass: Option<String>,
@@ -103,12 +109,18 @@ fn main() -> rustyline::Result<()> {
     }
 
     if args.mcp || args.job.is_some() || args.call.is_some() || args.supervise.is_some() || args.supervise_zk.is_some()
-        || args.agent || args.agent_status {
+        || args.agent || args.agent_status || args.alerts_setup {
         let home = match server::home::Home::new(args.home.clone()) {
             Ok(h) => h,
             Err(e) => { eprintln!("ERROR: cannot prepare home directory: {e}"); std::process::exit(1); }
         };
-        if args.mcp {
+        if args.alerts_setup {
+            use std::io::IsTerminal;
+            if let Err(e) = server::alert::setup_interactive(&home, std::io::stdin().is_terminal()) {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        } else if args.mcp {
             let session_dir = server::release::current_session_gh_dir();
             let ctx = mcp::Ctx { home: home.clone(), gh_session_dir: session_dir.clone() };
             let stdin = std::io::stdin();
@@ -261,5 +273,10 @@ mod tests {
         assert!(Args::try_parse_from(["arcus-cli", "--agent-status", "--home", "/x"]).unwrap().agent_status);
         assert_eq!(Args::try_parse_from(["arcus-cli", "--supervise-zk", "2", "--home", "/x"]).unwrap().supervise_zk, Some(2));
         assert!(Args::try_parse_from(["arcus-cli", "--supervise-zk", "x"]).is_err());
+    }
+    #[test] fn alerts_setup_parses() {
+        assert!(Args::try_parse_from(["arcus-cli", "--alerts-setup"]).unwrap().alerts_setup);
+        assert!(Args::try_parse_from(["arcus-cli", "--alerts-setup", "--home", "/x"]).is_ok());
+        assert!(Args::try_parse_from(["arcus-cli", "--alerts-setup", "--mcp"]).is_err());
     }
 }
