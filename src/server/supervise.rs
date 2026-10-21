@@ -76,8 +76,9 @@ pub fn supervise(home: &Home, name: &InstanceName) -> io::Result<()> {
     let cfg = InstanceConfig::load(&p.config())?;
     let prefix = home.build_prefix(&cfg.build_key);
     let log = open_log(&p)?;
+    super::options::write_conf(&cfg, &p.dir)?;
     let mut cmd = Command::new(prefix.join("bin/memcached"));
-    cmd.args(server_args(&cfg, &prefix)).current_dir(&p.dir);
+    cmd.args(server_args(&cfg, &prefix, &super::options::conf_path(&p.dir))).current_dir(&p.dir);
     run_supervised(&p.dir, cmd, log)
 }
 

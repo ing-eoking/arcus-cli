@@ -195,7 +195,7 @@ pub mod tests {
             name: "dev".into(), edition: Edition::Ee, version: "0.12.1".into(),
             features: BTreeSet::from([Feature::Zk]), build_key: "k".into(), port: 11211, memory_mb: 64,
             zk: Some(ZkTarget { ensemble: "10.0.0.1:2181".into(), local: false }),
-            service_code: Some("svc1".into()), sasl: None, repl: None,
+            service_code: Some("svc1".into()), sasl: None, repl: None, options: Default::default(),
         }
     }
     fn ip() -> IpAddr { "10.0.0.1".parse().unwrap() }

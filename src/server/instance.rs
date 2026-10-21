@@ -1,7 +1,7 @@
 //! Instance definition (`instances/<name>/instance.toml`) and server launch arguments.
 use super::features::{Edition, Feature};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::IpAddr;
 use std::path::Path;
@@ -28,6 +28,9 @@ pub struct InstanceConfig {
     pub service_code: Option<String>,
     pub sasl: Option<SaslConfig>,
     pub repl: Option<ReplConfig>,
+    /// User startup options (see `options`); old files without the table load as empty.
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
 }
 
 impl InstanceConfig {
@@ -43,17 +46,22 @@ impl InstanceConfig {
     }
 }
 
-/// Command-line arguments for `<prefix>/bin/memcached`.
-pub fn server_args(cfg: &InstanceConfig, prefix: &Path) -> Vec<String> {
+/// Command-line arguments for `<prefix>/bin/memcached`. With config-file support the generated
+/// `conf` comes first (argv[1]) and the managed options follow as flags, which win over the file.
+pub fn server_args(cfg: &InstanceConfig, prefix: &Path, conf: &Path) -> Vec<String> {
     let p = prefix.display();
-    let mut a: Vec<String> = vec![
+    let file_form = super::options::uses_config_file(cfg);
+    let mut a: Vec<String> = Vec::new();
+    if file_form { a.push(conf.display().to_string()); }
+    a.extend([
         "-E".into(), format!("{p}/lib/default_engine.so"),
         "-X".into(), format!("{p}/lib/userlog_logger.so"),
         "-p".into(), cfg.port.to_string(),
         "-m".into(), cfg.memory_mb.to_string(),
-    ];
+    ]);
     if let Some(z) = &cfg.zk { a.push("-z".into()); a.push(z.ensemble.clone()); }
     if cfg.sasl.is_some() { a.push("-S".into()); }
+    if !file_form { a.extend(super::options::cli_args(cfg)); }
     a
 }
 
@@ -87,21 +95,44 @@ mod tests {
             zk: Some(ZkTarget { ensemble: "127.0.0.1:2181".into(), local: true }),
             service_code: Some("svc1".into()),
             sasl: Some(SaslConfig { acl_group: "grp".into(), user: Some("dev".into()) }),
-            repl: None,
+            repl: None, options: BTreeMap::new(),
         }
     }
 
     #[test]
     fn server_args_full() {
-        assert_eq!(server_args(&cfg_sasl_local(), Path::new("/b")),
-            ["-E","/b/lib/default_engine.so","-X","/b/lib/userlog_logger.so","-p","11211","-m","64","-z","127.0.0.1:2181","-S"]);
+        assert_eq!(server_args(&cfg_sasl_local(), Path::new("/b"), Path::new("/i/arcus.conf")),
+            ["/i/arcus.conf","-E","/b/lib/default_engine.so","-X","/b/lib/userlog_logger.so","-p","11211","-m","64","-z","127.0.0.1:2181","-S"]);
     }
 
     #[test]
     fn server_args_standalone() {
         let mut c = cfg_sasl_local();
         c.zk = None; c.sasl = None;
-        assert_eq!(server_args(&c, Path::new("/b")).len(), 8);
+        assert_eq!(server_args(&c, Path::new("/b"), Path::new("/i/arcus.conf")).len(), 9);
+    }
+
+    #[test]
+    fn server_args_cli_form_for_old_public() {
+        let mut c = cfg_sasl_local();
+        c.edition = Edition::Public; c.version = "1.15.0".into(); c.zk = None; c.sasl = None;
+        c.options.insert("threads".into(), "8".into());
+        assert_eq!(server_args(&c, Path::new("/b"), Path::new("/i/arcus.conf")),
+            ["-E","/b/lib/default_engine.so","-X","/b/lib/userlog_logger.so","-p","11211","-m","64","-t","8"]);
+    }
+
+    #[test]
+    fn old_toml_without_options_loads() {
+        let dir = std::env::temp_dir().join(format!("arcus-inst-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("instance.toml");
+        std::fs::write(&p, "name=\"d\"\nedition=\"ee\"\nversion=\"0.12.1\"\nfeatures=[]\nbuild_key=\"k\"\nport=11211\nmemory_mb=64\n").unwrap();
+        assert!(InstanceConfig::load(&p).unwrap().options.is_empty());
+        let mut c = cfg_sasl_local();
+        c.options.insert("threads".into(), "8".into());
+        c.save(&p).unwrap();
+        assert_eq!(InstanceConfig::load(&p).unwrap().options["threads"], "8");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

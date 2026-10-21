@@ -37,6 +37,7 @@ pub fn registry() -> Vec<Box<dyn Tool>> {
         Box::new(Remote(Stop)),
         Box::new(Remote(StatusTool)),
     ];
+    v.extend(super::config_tools::registry());
     v.extend(super::remote_tools::registry());
     v
 }
@@ -842,7 +843,7 @@ fn setup_with(home: &crate::server::home::Home, args: &Value, connect: Connect, 
     };
     let cfg = InstanceConfig {
         name: name.as_str().to_string(), edition, version, features, build_key: key, port, memory_mb,
-        zk: zk_target, service_code, sasl, repl,
+        zk: zk_target, service_code, sasl, repl, options: Default::default(),
     };
 
     /* An existing ensemble must already define the ACL group; we never create it there. */
