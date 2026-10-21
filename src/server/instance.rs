@@ -61,7 +61,7 @@ pub fn server_args(cfg: &InstanceConfig, prefix: &Path, conf: &Path) -> Vec<Stri
     ]);
     if let Some(z) = &cfg.zk { a.push("-z".into()); a.push(z.ensemble.clone()); }
     if cfg.sasl.is_some() { a.push("-S".into()); }
-    if !file_form { a.extend(super::options::cli_args(cfg)); }
+    if file_form { a.extend(super::options::engine_config_args(cfg)); } else { a.extend(super::options::cli_args(cfg)); }
     a
 }
 
@@ -119,6 +119,16 @@ mod tests {
         c.options.insert("threads".into(), "8".into());
         assert_eq!(server_args(&c, Path::new("/b"), Path::new("/i/arcus.conf")),
             ["-E","/b/lib/default_engine.so","-X","/b/lib/userlog_logger.so","-p","11211","-m","64","-t","8"]);
+    }
+
+    #[test]
+    fn engine_config_is_a_flag_with_the_file_form() {
+        let mut c = cfg_sasl_local();
+        c.zk = None; c.sasl = None;
+        c.options.insert("engine_config".into(), "a=1;b=2".into());
+        let a = server_args(&c, Path::new("/b"), Path::new("/i/arcus.conf"));
+        assert_eq!(a[0], "/i/arcus.conf");
+        assert_eq!(a[a.len() - 2..], ["-e", "a=1;b=2"]);
     }
 
     #[test]

@@ -153,7 +153,11 @@ pub fn config_set_with(home: &Home, args: &Value, running: &dyn Fn(&InstanceName
     }
     match restart(&name) {
         Ok(msg) => ToolResult::ok(format!("Saved and applied: instance `{}` {msg}.", name.as_str()), Some(base(true, true))),
-        Err(e) => ToolResult { text: format!("Saved, but not applied: {e}"), structured: Some(base(false, false)), is_error: true },
+        Err(e) => {
+            let mut st = base(false, false);
+            st["saved"] = json!(true);
+            ToolResult { text: format!("Saved, but not applied: {e}"), structured: Some(st), is_error: true }
+        }
     }
 }
 
@@ -213,6 +217,14 @@ mod tests {
         assert!(!r.is_error);
         assert_eq!(n.get(), 1);
         assert_eq!(r.structured.unwrap()["restarted"], true);
+    }
+
+    #[test]
+    fn restart_failure_reports_saved() {
+        let h = home("rfail");
+        let r = config_set_with(&h, &json!({"name": "dev", "set": {"threads": 2}, "restart": true}), &|_| Ok(true), &|_| Err("boom".into()));
+        assert!(r.is_error);
+        assert_eq!(r.structured.unwrap()["saved"], true);
     }
 
     #[test]
