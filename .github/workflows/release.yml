@@ -26,14 +26,16 @@ jobs:
             os: ubuntu-22.04-arm
             zigbuild: true
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-latest
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # zookeeper 0.8.0 fails to compile from Rust 1.100.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.1
           targets: ${{ matrix.target }}
 
       - name: Install zig and cargo-zigbuild
