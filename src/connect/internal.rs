@@ -5,10 +5,18 @@ use std::time::Duration;
 use super::{stdout_sink, Sink};
 use rsasl::prelude::*;
 
-pub(crate) fn authenticate<S>(mut stream: S) -> io::Result<S>
+/// Writes the server's final SASL reply to `sink`. Only I/O errors are returned;
+/// a failed login keeps the connection usable.
+pub(crate) fn authenticate<S>(stream: &mut S, sink: &Sink) -> io::Result<()>
 where S: Read + Write
 {
-    let mut rbuf = BufReader::new(&mut stream);
+    let mut rbuf = BufReader::new(stream);
+    let reply = |line: &str| {
+        if let Ok(mut out) = sink.lock() {
+            let _ = out.write_all(line.as_bytes());
+            let _ = out.flush();
+        }
+    };
 
     let mut username = String::new();
     print!("username: ");
@@ -17,11 +25,10 @@ where S: Read + Write
     let username = username.trim().to_string();
     let password = rpassword::prompt_password("password: ")?;
 
-    let config = SASLConfig::with_credentials(
-        None,
-        username,
-        password
-    ).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Config Error: {}", e)))?;
+    let config = match SASLConfig::with_credentials(None, username, password) {
+        Ok(c) => c,
+        Err(e) => { eprintln!("ERROR: SASL config: {}", e); return Ok(()); }
+    };
 
     let client = SASLClient::new(config);
 
@@ -32,23 +39,27 @@ where S: Read + Write
     rbuf.read_line(&mut line)?;
 
     let Some(mech_list) = line.strip_prefix("SASL_MECH ") else {
-        return Err(io::Error::new(io::ErrorKind::InvalidData,
-                                  format!("Protocol error: {}", line.trim_end())));
+        reply(&line);
+        return Ok(());
     };
     let server_mechs: Vec<&Mechname> = mech_list.split_whitespace()
                                                 .filter_map(|s| Mechname::parse(s.as_bytes()).ok())
                                                 .collect();
 
-    let mut session = client.start_suggested(&server_mechs)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Negotiation failed: {}", e)))?;
+    let mut session = match client.start_suggested(&server_mechs) {
+        Ok(s) => s,
+        Err(e) => { eprintln!("ERROR: SASL negotiation failed: {}", e); return Ok(()); }
+    };
 
     let mut mech_param = Some(session.get_mechname().to_string() + " ");
     let mut input_data: Option<Vec<u8>> = None;
 
     loop {
         let mut out = Vec::new();
-        session.step(input_data.as_deref(), &mut out)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        if let Err(e) = session.step(input_data.as_deref(), &mut out) {
+            eprintln!("ERROR: SASL step failed: {}", e);
+            return Ok(());
+        }
 
         let mut req = format!("sasl auth {}{}\r\n",
             mech_param.take().unwrap_or_default(),
@@ -70,14 +81,11 @@ where S: Read + Write
             rbuf.read_exact(&mut data)?;
             data.truncate(len);
             input_data = Some(data);
-        } else if line == "SASL_OK\r\n" {
-            break;
         } else {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("Auth failed: {}", line.trim())));
+            reply(&line);
+            return Ok(());
         }
     }
-
-    Ok(stream)
 }
 
 /// A bidirectional byte stream (TCP or Unix domain socket).
@@ -103,8 +111,8 @@ impl<S: Stream> Default for StreamClient<S> {
 impl<S: Stream> StreamClient<S> {
     pub fn connect(&mut self, addr: &str) -> io::Result<()> {
         self.close();
-        let stream = S::open(addr)?;
-        let stream = if self.auth { authenticate(stream)? } else { stream };
+        let mut stream = S::open(addr)?;
+        if self.auth { authenticate(&mut stream, &self.sink)?; }
 
         let mut reader = stream.try_clone()?;
         let (tx, rx) = mpsc::channel();
